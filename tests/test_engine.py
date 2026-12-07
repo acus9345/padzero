@@ -183,6 +183,161 @@ class TestPadZeroEngine(unittest.TestCase):
                 cli_main(["c_orderbook", "--instances", "-1"])
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_rust_lifetime_with_trailing_impl_and_std_paths(self) -> None:
+        rust_src = """#[repr(C)]
+        pub struct NativeHandle<'a, T> {
+            pub flag: bool,
+            pub name: &'static str,
+            pub slice: &'a [u8],
+            pub dyn_box: Box<dyn Send>,
+            pub cycles: std::sync::atomic::AtomicU32,
+            pub marker: std::marker::PhantomData<T>,
+        }
+
+        impl<'a, T> NativeHandle<'a, T> {
+            pub fn helper(&self) {
+                let x: u64 = 1;
+            }
+        }"""
+        comp = analyze_source(rust_src)
+        self.assertEqual(comp.language, "rust")
+        self.assertEqual(comp.struct_name, "NativeHandle")
+        names = [f.name for f in comp.original.placed_fields]
+        self.assertEqual(
+            names, ["flag", "name", "slice", "dyn_box", "cycles", "marker"]
+        )
+        by_name = {f.name: f for f in comp.original.placed_fields}
+        self.assertEqual(by_name["name"].size, 16)
+        self.assertEqual(by_name["slice"].size, 16)
+        self.assertEqual(by_name["dyn_box"].size, 16)
+        self.assertEqual(by_name["cycles"].size, 4)
+        self.assertEqual(by_name["cycles"].align, 4)
+        self.assertTrue(by_name["cycles"].is_atomic_or_hot)
+        self.assertEqual(by_name["marker"].size, 0)
+
+    def test_leading_comments_do_not_hijack_language_or_headers(self) -> None:
+        c_src = """/* Previously: CREATE TABLE legacy (id int); struct Fake { int x; }; */
+        typedef struct {
+            char a;
+            double b;
+        } AnonPair;"""
+        comp_c = analyze_source(c_src)
+        self.assertEqual(comp_c.language, "c")
+        self.assertEqual(comp_c.struct_name, "AnonPair")
+        self.assertEqual([f.name for f in comp_c.original.placed_fields], ["a", "b"])
+
+        sql_src = """-- Replaces CREATE TABLE old_tbl (a int);
+        CREATE TABLE new_tbl (
+            flag BOOLEAN NOT NULL,
+            id BIGINT NOT NULL
+        );"""
+        comp_sql = analyze_source(sql_src)
+        self.assertEqual(comp_sql.language, "sql")
+        self.assertEqual(comp_sql.struct_name, "new_tbl")
+        self.assertEqual(
+            [f.name for f in comp_sql.original.placed_fields], ["flag", "id"]
+        )
+
+    def test_c_single_line_fn_ptr_and_bitfield_detection(self) -> None:
+        single_c = "struct Pair { bool a; uint64_t b; };"
+        comp_pair = analyze_source(single_c)
+        self.assertEqual(comp_pair.language, "c")
+        self.assertEqual(
+            [(f.name, f.size) for f in comp_pair.original.placed_fields],
+            [("a", 1), ("b", 8)],
+        )
+
+        cb_c = """struct Callbacks {
+            uint8_t active : 1;
+            void (*on_tick)(int, void *);
+        };"""
+        self.assertEqual(detect_language(cb_c), "c")
+        comp_cb = analyze_source(cb_c)
+        by_name = {f.name: f for f in comp_cb.original.placed_fields}
+        self.assertIn("on_tick", by_name)
+        self.assertEqual(by_name["on_tick"].size, 8)
+        self.assertEqual(by_name["on_tick"].align, 8)
+        self.assertIn("void (*on_tick)(int, void *);", comp_cb.refactored_code)
+        self.assertNotIn("void (*on_tick)(int, void *) on_tick", comp_cb.refactored_code)
+
+    def test_go_block_comments_generics_multi_name_and_single_line(self) -> None:
+        go_src = """// type Old struct {
+        type Worker[T any] struct {
+            /* state flags */
+            Active bool /* @hot */
+            A, B   uint64
+            State  atomic.Uint32
+        }"""
+        comp = analyze_source(go_src)
+        self.assertEqual(comp.language, "go")
+        self.assertEqual(comp.struct_name, "Worker")
+        by_name = {f.name: f for f in comp.original.placed_fields}
+        self.assertEqual(list(by_name.keys()), ["Active", "A", "B", "State"])
+        self.assertEqual(by_name["Active"].size, 1)
+        self.assertTrue(by_name["Active"].is_atomic_or_hot)
+        self.assertEqual(by_name["A"].size, 8)
+        self.assertEqual(by_name["B"].size, 8)
+        self.assertEqual(by_name["State"].size, 4)
+
+        single_go = analyze_source("type Pair struct { A bool; B uint64 }")
+        self.assertEqual(single_go.language, "go")
+        self.assertEqual(
+            [(f.name, f.size) for f in single_go.original.placed_fields],
+            [("A", 1), ("B", 8)],
+        )
+
+    def test_sql_whitespace_notnull_generated_numeric_check_and_single_line(self) -> None:
+        sql_src = """CREATE TABLE IF NOT EXISTS public."audit_log" (
+            flag BOOLEAN NOT  NULL,
+            id BIGINT GENERATED ALWAYS AS IDENTITY,
+            price NUMERIC(10, 2) NOT NULL,
+            CONSTRAINT chk_pos CHECK (
+                price > 0
+            )
+        );"""
+        comp = analyze_source(sql_src)
+        self.assertEqual(comp.struct_name, "public.audit_log")
+        by_name = {f.name: f for f in comp.original.placed_fields}
+        self.assertEqual(list(by_name.keys()), ["flag", "id", "price"])
+        self.assertEqual(by_name["id"].size, 8)
+        self.assertEqual(by_name["id"].align, 8)
+        self.assertIn("flag               BOOLEAN NOT NULL", comp.refactored_code)
+
+        single_sql = analyze_source("CREATE TABLE t (a BOOLEAN NOT NULL, b BIGINT NOT NULL);")
+        self.assertEqual(single_sql.language, "sql")
+        self.assertEqual(
+            [(f.name, f.size) for f in single_sql.original.placed_fields],
+            [("a", 1), ("b", 8)],
+        )
+
+    def test_cli_utf8_bom_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bom_file = os.path.join(tmpdir, "bom.c")
+            with open(bom_file, "w", encoding="utf-8-sig") as f:
+                f.write("struct BomNode { bool flag; uint64_t id; };")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = cli_main([bom_file, "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["struct_name"], "BomNode")
+            self.assertEqual(
+                [p["name"] for p in payload["original"]["placed_fields"]],
+                ["flag", "id"],
+            )
+
+    def test_optimize_does_not_regress_size_on_interleaved_non_power_two(self) -> None:
+        sql_src = """CREATE TABLE t (
+            a TIMETZ NOT NULL,
+            b CHAR(2) NOT NULL,
+            c TIMETZ NOT NULL,
+            d CHAR(2) NOT NULL
+        );"""
+        comp = analyze_source(sql_src)
+        self.assertEqual(comp.original.total_size, 56)
+        self.assertEqual(comp.optimized.total_size, 56)
+        self.assertEqual(comp.bytes_saved_per_item, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

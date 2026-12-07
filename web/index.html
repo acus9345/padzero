@@ -452,7 +452,7 @@
             </span>
           </div>
           <p id="textPresetDesc" class="text-xs mt-1 leading-snug" style="color: var(--ink-secondary);">
-            Alternating 1B flags and 8B pointers/timestamps waste 24 bytes per node and split the struct across two 64B L1 cache lines.
+            Alternating 1B flags and 8B pointers/timestamps waste 32 bytes per node and split the struct across two 64B L1 cache lines.
           </p>
         </div>
       </div>
@@ -843,7 +843,7 @@
       c_orderbook: {
         title: 'C11 HFT OrderBook Tick Node',
         language: 'c',
-        description: 'Alternating 1B flags and 8B pointers/timestamps waste 24 bytes per node and split the struct across two 64B L1 cache lines.',
+        description: 'Alternating 1B flags and 8B pointers/timestamps waste 32 bytes per node and split the struct across two 64B L1 cache lines.',
         code: `struct OrderTickNode {
     bool is_aggressive;          // 1B flag
     uint64_t order_id;           // 8B identifier
@@ -945,11 +945,91 @@ pub struct TelemetryFrame {
         .replace(/'/g, '&#39;');
     }
 
-    function extractBalancedBlock(source, openIdx, openCh = '{', closeCh = '}', lineComment = '//') {
+    function isCharLiteral(source, quoteIdx) {
+      const n = source.length;
+      let i = quoteIdx + 1;
+      if (i >= n || source[i] === '\n') return false;
+      if (source[i] === '\\') {
+        i += 2;
+        const limit = Math.min(n, quoteIdx + 16);
+        while (i < limit && source[i] !== '\n') {
+          if (source[i] === "'") return true;
+          i++;
+        }
+        return false;
+      }
+      return i + 1 < n && source[i] !== "'" && source[i + 1] === "'";
+    }
+
+    function maskComments(source, lineComment = '//') {
+      const out = [];
+      let inSingle = false, inDouble = false, inBacktick = false;
+      let inLineComment = false, inBlockComment = false;
+      const n = source.length;
+      for (let i = 0; i < n; i++) {
+        const ch = source[i];
+        if (inLineComment) {
+          if (ch === '\n') { inLineComment = false; out.push('\n'); }
+          else out.push(' ');
+          continue;
+        }
+        if (inBlockComment) {
+          if (ch === '*' && i + 1 < n && source[i + 1] === '/') {
+            inBlockComment = false;
+            out.push('  ');
+            i++;
+            continue;
+          }
+          out.push(ch === '\n' ? '\n' : ' ');
+          continue;
+        }
+        if (inSingle) {
+          if (ch === '\\' && lineComment !== '--' && i + 1 < n) { out.push('  '); i++; continue; }
+          if (ch === "'") { inSingle = false; out.push("'"); }
+          else out.push(ch === '\n' ? '\n' : ' ');
+          continue;
+        }
+        if (inDouble) {
+          if (ch === '\\' && lineComment !== '--' && i + 1 < n) { out.push('  '); i++; continue; }
+          if (ch === '"') { inDouble = false; out.push('"'); }
+          else out.push(ch === '\n' ? '\n' : ' ');
+          continue;
+        }
+        if (inBacktick) {
+          if (ch === '`') { inBacktick = false; out.push('`'); }
+          else out.push(ch === '\n' ? '\n' : ' ');
+          continue;
+        }
+        if (source.startsWith(lineComment, i)) {
+          inLineComment = true;
+          out.push(' '.repeat(lineComment.length));
+          i += lineComment.length - 1;
+          continue;
+        }
+        if (ch === '/' && i + 1 < n && source[i + 1] === '*') {
+          inBlockComment = true;
+          out.push('  ');
+          i++;
+          continue;
+        }
+        if (ch === "'" && (lineComment === '--' || isCharLiteral(source, i))) {
+          inSingle = true; out.push("'"); continue;
+        }
+        if (ch === '"' && lineComment !== '--') { inDouble = true; out.push('"'); continue; }
+        if (ch === '`' && lineComment !== '--') { inBacktick = true; out.push('`'); continue; }
+        out.push(ch);
+      }
+      return out.join('');
+    }
+
+    function extractBalancedBlockWithEnd(source, openIdx, openCh = '{', closeCh = '}', lineComment = '//') {
       if (openIdx < 0 || openIdx >= source.length || source[openIdx] !== openCh) {
-        const first = source.indexOf(openCh);
-        const last = source.lastIndexOf(closeCh);
-        return (first !== -1 && last > first) ? source.slice(first + 1, last) : source;
+        if (openCh === '{') {
+          const first = source.indexOf(openCh);
+          const last = source.lastIndexOf(closeCh);
+          if (first !== -1 && last > first) return [source.slice(first + 1, last), last];
+        }
+        return [source, source.length];
       }
       let depth = 0;
       let inSingle = false, inDouble = false, inBacktick = false;
@@ -992,16 +1072,20 @@ pub struct TelemetryFrame {
           i++;
           continue;
         }
-        if (ch === "'") { inSingle = true; continue; }
+        if (ch === "'" && (lineComment === '--' || isCharLiteral(source, i))) { inSingle = true; continue; }
         if (ch === '"') { inDouble = true; continue; }
         if (ch === '`' && lineComment !== '--') { inBacktick = true; continue; }
         if (ch === openCh) depth++;
         else if (ch === closeCh) {
           depth--;
-          if (depth === 0) return source.slice(openIdx + 1, i);
+          if (depth === 0) return [source.slice(openIdx + 1, i), i];
         }
       }
-      return source.slice(openIdx + 1);
+      return [source.slice(openIdx + 1), source.length];
+    }
+
+    function extractBalancedBlock(source, openIdx, openCh = '{', closeCh = '}', lineComment = '//') {
+      return extractBalancedBlockWithEnd(source, openIdx, openCh, closeCh, lineComment)[0];
     }
 
     function splitCLikeLines(body) {
@@ -1046,38 +1130,210 @@ pub struct TelemetryFrame {
       return results;
     }
 
-    function splitGoLine(line) {
-      const out = [];
-      let comment = '';
-      let inDouble = false, inBacktick = false;
-      for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
+    function splitCStatements(body) {
+      const statements = [];
+      let curCode = [];
+      let curComments = [];
+      for (const [line, comment] of splitCLikeLines(body)) {
+        if (line.startsWith('#')) continue;
+        if (comment) curComments.push(comment);
+        let idx = 0;
+        while (idx < line.length) {
+          const semi = line.indexOf(';', idx);
+          if (semi === -1) {
+            const rem = line.slice(idx).trim();
+            if (rem) curCode.push(rem);
+            break;
+          }
+          const part = line.slice(idx, semi).trim();
+          if (part) curCode.push(part);
+          const stmt = curCode.join(' ').trim();
+          if (stmt) statements.push([stmt, curComments.join(' ').trim()]);
+          curCode = [];
+          curComments = [];
+          idx = semi + 1;
+        }
+      }
+      return statements;
+    }
+
+    function splitGoStatements(body) {
+      const results = [];
+      let out = [];
+      let comments = [];
+      let inDouble = false, inBacktick = false, inLineComment = false, inBlockComment = false;
+      let braceDepth = 0, parenDepth = 0;
+      const n = body.length;
+      const flush = () => {
+        const code = out.join('').trim();
+        const comm = comments.filter(Boolean).join(' ').trim();
+        if (code) results.push([code, comm]);
+        out = [];
+        comments = [];
+      };
+      for (let i = 0; i < n; i++) {
+        const ch = body[i];
+        if (inLineComment) {
+          const end = body.indexOf('\n', i);
+          if (end === -1) {
+            const c = body.slice(i).trim();
+            if (c) comments.push(c);
+            flush();
+            return results;
+          }
+          const c = body.slice(i, end).trim();
+          if (c) comments.push(c);
+          inLineComment = false;
+          flush();
+          i = end;
+          continue;
+        }
+        if (inBlockComment) {
+          const end = body.indexOf('*/', i);
+          if (end === -1) {
+            const c = body.slice(i).trim();
+            if (c) comments.push(c);
+            break;
+          }
+          const c = body.slice(i, end).trim();
+          if (c) comments.push(c);
+          inBlockComment = false;
+          i = end + 1;
+          continue;
+        }
         if (inBacktick) {
           if (ch === '`') inBacktick = false;
           continue;
         }
         if (inDouble) {
           out.push(ch);
-          if (ch === '\\' && i + 1 < line.length) { out.push(line[++i]); continue; }
+          if (ch === '\\' && i + 1 < n) { out.push(body[++i]); continue; }
           if (ch === '"') inDouble = false;
           continue;
         }
         if (ch === '`') { inBacktick = true; continue; }
         if (ch === '"') { inDouble = true; out.push(ch); continue; }
-        if (ch === '/' && i + 1 < line.length && line[i + 1] === '/') {
-          comment = line.slice(i + 2).trim();
-          break;
+        if (ch === '/' && i + 1 < n && body[i + 1] === '/') { inLineComment = true; i++; continue; }
+        if (ch === '/' && i + 1 < n && body[i + 1] === '*') { inBlockComment = true; i++; continue; }
+        if (ch === '{') braceDepth++;
+        else if (ch === '}' && braceDepth > 0) braceDepth--;
+        else if (ch === '(') parenDepth++;
+        else if (ch === ')' && parenDepth > 0) parenDepth--;
+        if (ch === '\n' || (ch === ';' && braceDepth === 0 && parenDepth === 0)) {
+          flush();
+          continue;
         }
         out.push(ch);
       }
-      return [out.join('').trim(), comment];
+      flush();
+      return results;
+    }
+
+    function splitRustItems(body) {
+      const items = [];
+      for (const [line, comment] of splitCLikeLines(body)) {
+        if (line.startsWith('#[')) continue;
+        let cur = [];
+        let angle = 0, paren = 0, bracket = 0;
+        for (const ch of line) {
+          if (ch === '<') angle++;
+          else if (ch === '>' && angle > 0) angle--;
+          else if (ch === '(') paren++;
+          else if (ch === ')' && paren > 0) paren--;
+          else if (ch === '[') bracket++;
+          else if (ch === ']' && bracket > 0) bracket--;
+          else if (ch === ',' && angle === 0 && paren === 0 && bracket === 0) {
+            const part = cur.join('').trim();
+            if (part && !part.startsWith('#[')) items.push([part, comment]);
+            cur = [];
+            continue;
+          }
+          cur.push(ch);
+        }
+        const rem = cur.join('').trim();
+        if (rem && !rem.startsWith('#[')) items.push([rem, comment]);
+      }
+      return items;
+    }
+
+    function splitSqlClauses(body) {
+      const clauses = [];
+      let cur = [];
+      let comments = [];
+      let inSingle = false, inDouble = false, inLineComment = false, inBlockComment = false;
+      let parenDepth = 0;
+      let lastJustClosed = false;
+      const n = body.length;
+      const flush = () => {
+        const text = cur.join('').replace(/\s+/g, ' ').trim();
+        const comm = comments.filter(Boolean).join(' ').trim();
+        if (text) clauses.push([text, comm]);
+        cur = [];
+        comments = [];
+      };
+      for (let i = 0; i < n; i++) {
+        const ch = body[i];
+        if (inLineComment) {
+          const end = body.indexOf('\n', i);
+          const c = (end === -1 ? body.slice(i) : body.slice(i, end)).trim();
+          if (c) {
+            if (lastJustClosed && clauses.length > 0) {
+              const prev = clauses[clauses.length - 1];
+              prev[1] = `${prev[1]} ${c}`.trim();
+            } else {
+              comments.push(c);
+            }
+          }
+          if (end === -1) return clauses;
+          inLineComment = false;
+          lastJustClosed = false;
+          i = end;
+          continue;
+        }
+        if (inBlockComment) {
+          const end = body.indexOf('*/', i);
+          if (end === -1) break;
+          const c = body.slice(i, end).trim();
+          if (c) comments.push(c);
+          inBlockComment = false;
+          i = end + 1;
+          continue;
+        }
+        if (inSingle) {
+          cur.push(ch);
+          if (ch === "'") inSingle = false;
+          continue;
+        }
+        if (inDouble) {
+          cur.push(ch);
+          if (ch === '"') inDouble = false;
+          continue;
+        }
+        if (ch === '-' && i + 1 < n && body[i + 1] === '-') { inLineComment = true; i++; continue; }
+        if (ch === '/' && i + 1 < n && body[i + 1] === '*') { inBlockComment = true; i++; continue; }
+        if (ch === "'") { inSingle = true; lastJustClosed = false; cur.push(ch); continue; }
+        if (ch === '"') { inDouble = true; lastJustClosed = false; cur.push(ch); continue; }
+        if (ch === '(') { parenDepth++; lastJustClosed = false; }
+        else if (ch === ')' && parenDepth > 0) { parenDepth--; lastJustClosed = false; }
+        else if (ch === ',' && parenDepth === 0) {
+          flush();
+          lastJustClosed = true;
+          continue;
+        } else if (!/\s/.test(ch)) {
+          lastJustClosed = false;
+        }
+        cur.push((ch === '\r' || ch === '\n' || ch === '\t') ? ' ' : ch);
+      }
+      flush();
+      return clauses;
     }
 
     function detectLanguage(source) {
-      const s = source.trim();
-      if (/\bCREATE\s+TABLE\b/i.test(s)) return 'sql';
-      if (/\btype\s+\w+\s+struct\b/.test(s)) return 'go';
-      if (/#\[repr\(/.test(s) || (/\b(?:pub(?:\([^)]*\))?\s+)?struct\s+\w+\s*\{/.test(s) && /\b\w+\s*:\s*[\w<\[\]&*(]/.test(s))) return 'rust';
+      const maskedSql = maskComments(source, '--');
+      if (/\bCREATE\s+TABLE\b/i.test(maskedSql)) return 'sql';
+      const masked = maskComments(source, '//');
+      if (/\btype\s+\w+(?:\[[^\]]*\])?\s+struct\b/.test(masked)) return 'go';
+      if (/#\[repr\(/.test(masked) || (/\b(?:pub(?:\([^)]*\))?\s+)?struct\s+\w+(?:\s*<[^>]*>)?\s*\{/.test(masked) && /\b\w+\s*:\s*[A-Za-z_<\[\]&*(]/.test(masked))) return 'rust';
       return 'c';
     }
 
@@ -1092,59 +1348,76 @@ pub struct TelemetryFrame {
       const fields = [];
 
       if (lang === 'c') {
-        const openMatch = source.match(/\bstruct(?:\s+(\w+))?\s*\{/);
-        const tdsMatch = source.match(/\}\s*(\w+)\s*;/);
+        const masked = maskComments(source, '//');
+        const openMatch = masked.match(/\bstruct(?:\s+(\w+))?\s*\{/);
+        let body;
+        let tdsMatch = null;
+        if (openMatch) {
+          const openIdx = openMatch.index + openMatch[0].length - 1;
+          const [extracted, closeIdx] = extractBalancedBlockWithEnd(source, openIdx, '{', '}', '//');
+          body = extracted;
+          if (closeIdx < masked.length) {
+            tdsMatch = masked.slice(closeIdx + 1).match(/^\s*(\w+)\s*;/);
+          }
+        } else {
+          body = extractBalancedBlock(source, -1, '{', '}', '//');
+          tdsMatch = masked.match(/\}\s*(\w+)\s*;/);
+        }
         if (openMatch && openMatch[1]) structName = openMatch[1];
         else if (tdsMatch) structName = tdsMatch[1];
-        const openIdx = openMatch ? openMatch.index + openMatch[0].length - 1 : -1;
-        const body = extractBalancedBlock(source, openIdx, '{', '}', '//');
-        for (const [line, comment] of splitCLikeLines(body)) {
-          if (!line.endsWith(';')) continue;
-          const decl = line.slice(0, -1).trim();
-          if (!decl) continue;
-
+        for (const [decl, comment] of splitCStatements(body)) {
           let fieldName = '';
           let typePart = '';
           let count = 1;
           let arrDims = '';
+          let displayType = '';
+          let size = 4, align = 4;
+          const fnMatch = decl.match(/^(.+?)\(\s*(\*+)\s*(\w+)\s*\)\s*\([^)]*\)\s*$/);
           const arrMatch = decl.match(/(\w+)\s*((?:\[\d+\])+)\s*$/);
-          if (arrMatch) {
+          if (fnMatch) {
+            fieldName = fnMatch[3];
+            typePart = decl;
+            displayType = decl;
+            size = 8; align = 8;
+          } else if (arrMatch) {
             fieldName = arrMatch[1];
             arrDims = arrMatch[2];
             const dims = [...arrDims.matchAll(/\[(\d+)\]/g)].map(x => parseInt(x[1], 10));
             count = dims.reduce((a, b) => a * b, 1);
             typePart = decl.slice(0, arrMatch.index).trim();
+            displayType = `${typePart}${arrDims}`;
           } else {
             const ptrMatch = decl.match(/(\*+)\s*(\w+)\s*$/);
             if (ptrMatch) {
               fieldName = ptrMatch[2];
               typePart = decl.slice(0, ptrMatch.index + ptrMatch[1].length).trim();
             } else {
-              const lastSpace = decl.lastIndexOf(' ');
-              if (lastSpace === -1) continue;
-              typePart = decl.slice(0, lastSpace).trim();
-              fieldName = decl.slice(lastSpace + 1).trim();
+              const wsMatch = decl.match(/^([\s\S]*?)\s+(\S+)$/);
+              if (!wsMatch) continue;
+              typePart = wsMatch[1].trim();
+              fieldName = wsMatch[2].trim();
+            }
+            displayType = typePart;
+          }
+          if (!fnMatch) {
+            const cleanType = typePart
+              .replace(/_Atomic\s*\(\s*([^)]+?)\s*\)/g, '$1')
+              .replace(/\b(volatile|const|restrict|_Atomic)\b/g, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (typePart.includes('*') || cleanType.includes('*')) {
+              size = 8; align = 8;
+            } else if (C_TYPES[cleanType]) {
+              [size, align] = C_TYPES[cleanType];
             }
           }
-          const cleanType = typePart
-            .replace(/_Atomic\s*\(\s*([^)]+?)\s*\)/g, '$1')
-            .replace(/\b(volatile|const|restrict|_Atomic)\b/g, '')
-            .replace(/\s+/g, ' ')
-            .trim();
-          let size = 4, align = 4;
-          if (typePart.includes('*') || cleanType.includes('*')) {
-            size = 8; align = 8;
-          } else if (C_TYPES[cleanType]) {
-            [size, align] = C_TYPES[cleanType];
-          }
-          const displayType = arrDims ? `${typePart}${arrDims}` : typePart;
           fields.push({
             name: fieldName,
             rawType: displayType,
             size,
             align,
             count,
-            isHot: isHotOrAtomic(fieldName, displayType, comment),
+            isHot: isHotOrAtomic(fieldName, typePart, comment),
             isZero: size * count === 0,
             nullable: false,
             comment
@@ -1152,19 +1425,24 @@ pub struct TelemetryFrame {
         }
       } else if (lang === 'go') {
         structName = 'GoStruct';
-        const openMatch = source.match(/\btype\s+(\w+)\s+struct\s*\{/);
+        const masked = maskComments(source, '//');
+        const openMatch = masked.match(/\btype\s+(\w+)(?:\[[^\]]*\])?\s+struct\s*\{/);
         if (openMatch) structName = openMatch[1];
         const openIdx = openMatch ? openMatch.index + openMatch[0].length - 1 : -1;
         const body = extractBalancedBlock(source, openIdx, '{', '}', '//');
-        for (const rawLine of body.split('\n')) {
-          const stripped = rawLine.trim();
-          if (!stripped || stripped.startsWith('//')) continue;
-          const [line, comment] = splitGoLine(stripped);
-          if (!line) continue;
-          const parts = line.split(/\s+/);
-          if (parts.length < 2) continue;
-          const fieldName = parts[0];
-          const typePart = parts.slice(1).join(' ');
+        for (const [line, comment] of splitGoStatements(body)) {
+          let fieldNames = [];
+          let typePart = '';
+          const multiMatch = line.match(/^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s+([\s\S]+)$/);
+          if (multiMatch) {
+            fieldNames = multiMatch[1].split(',').map(s => s.trim());
+            typePart = multiMatch[2].trim();
+          } else {
+            const wsMatch = line.match(/^(\S+)\s+([\s\S]+)$/);
+            if (!wsMatch) continue;
+            fieldNames = [wsMatch[1].trim()];
+            typePart = wsMatch[2].trim();
+          }
           let count = 1;
           let baseType = typePart;
           const arrMatch = typePart.match(/^\[(\d+)\](.+)$/);
@@ -1184,31 +1462,34 @@ pub struct TelemetryFrame {
             size = 8; align = 8;
           } else if (baseType.startsWith('[]')) {
             size = 24; align = 8;
+          } else if (baseType.startsWith('interface{') || baseType.startsWith('interface {')) {
+            size = 16; align = 8;
           } else if (GO_TYPES[baseType]) {
             [size, align] = GO_TYPES[baseType];
           }
           if (count === 0) isZero = true;
-          fields.push({
-            name: fieldName,
-            rawType: typePart,
-            size,
-            align,
-            count,
-            isHot: isHotOrAtomic(fieldName, typePart, comment),
-            isZero,
-            nullable: false,
-            comment
-          });
+          for (const fieldName of fieldNames) {
+            fields.push({
+              name: fieldName,
+              rawType: typePart,
+              size,
+              align,
+              count,
+              isHot: isHotOrAtomic(fieldName, typePart, comment),
+              isZero,
+              nullable: false,
+              comment
+            });
+          }
         }
       } else if (lang === 'rust') {
         structName = 'RustStruct';
-        const openMatch = source.match(/\b(?:pub(?:\([^)]*\))?\s+)?struct\s+(\w+)\s*\{/);
+        const masked = maskComments(source, '//');
+        const openMatch = masked.match(/\b(?:pub(?:\([^)]*\))?\s+)?struct\s+(\w+)(?:\s*<[^>]*>)?\s*\{/);
         if (openMatch) structName = openMatch[1];
         const openIdx = openMatch ? openMatch.index + openMatch[0].length - 1 : -1;
         const body = extractBalancedBlock(source, openIdx, '{', '}', '//');
-        for (const [rawLine, comment] of splitCLikeLines(body)) {
-          if (rawLine.startsWith('#[')) continue;
-          const line = rawLine.replace(/,$/, '').trim();
+        for (const [line, comment] of splitRustItems(body)) {
           const colonIdx = line.indexOf(':');
           if (colonIdx === -1) continue;
           const fieldName = line.slice(0, colonIdx).replace(/^\s*pub(?:\([^)]*\))?\s+/, '').trim();
@@ -1220,17 +1501,18 @@ pub struct TelemetryFrame {
             baseType = arrMatch[1].trim();
             count = parseInt(arrMatch[2], 10);
           }
+          const normType = baseType.replace(/\b(?:std|core|alloc)::(?:\w+::)+/g, '');
           let size = 8, align = 8, isZero = false;
-          if (baseType === '()' || baseType.startsWith('PhantomData')) {
+          if (normType === '()' || normType.startsWith('PhantomData')) {
             size = 0; align = 1; isZero = true;
-          } else if (/^&(?:'\w+\s+)?(?:mut\s+)?(?:str|\[|dyn\b)/.test(baseType)) {
+          } else if (/^&(?:'\w+\s+)?(?:mut\s+)?(?:str|\[|dyn\b)/.test(normType) || /^(?:Box|Arc)<\s*(?:str|\[|dyn\b)/.test(normType)) {
             size = 16; align = 8;
-          } else if (baseType.startsWith('&') || baseType.startsWith('*') || baseType.startsWith('Box<') || baseType.startsWith('Arc<')) {
+          } else if (normType.startsWith('&') || normType.startsWith('*const') || normType.startsWith('*mut') || normType.startsWith('Box<') || normType.startsWith('Arc<')) {
             size = 8; align = 8;
-          } else if (baseType.startsWith('Vec<')) {
+          } else if (normType.startsWith('Vec<')) {
             size = 24; align = 8;
-          } else if (RUST_TYPES[baseType]) {
-            [size, align] = RUST_TYPES[baseType];
+          } else if (RUST_TYPES[normType]) {
+            [size, align] = RUST_TYPES[normType];
           }
           if (count === 0) isZero = true;
           fields.push({
@@ -1247,37 +1529,34 @@ pub struct TelemetryFrame {
         }
       } else if (lang === 'sql') {
         structName = 'postgres_table';
-        const m = source.match(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w."]+)\s*\(/i);
+        const masked = maskComments(source, '--');
+        const m = masked.match(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w."]+)\s*\(/i);
         if (m) structName = m[1].replace(/"/g, '');
-        const openIdx = m ? m.index + m[0].length - 1 : -1;
-        const body = extractBalancedBlock(source, openIdx, '(', ')', '--');
-        for (const rawLine of body.split('\n')) {
-          let line = rawLine.trim();
-          if (!line || line.startsWith('--')) continue;
-          let comment = '';
-          if (line.includes('--')) {
-            const parts = line.split('--');
-            line = parts[0].trim();
-            comment = parts.slice(1).join('--').trim();
-          }
-          line = line.replace(/,$/, '').trim();
-          if (!line) continue;
-          if (/^(PRIMARY\s+KEY|FOREIGN\s+KEY|CONSTRAINT|UNIQUE|CHECK)\b/i.test(line)) continue;
-          const parts = line.split(/\s+/);
-          if (parts.length < 2) continue;
-          const colName = parts[0].replace(/^"|"$/g, '');
-          const rest = parts.slice(1).join(' ');
-          const nullable = !/\b(NOT\s+NULL|PRIMARY\s+KEY)\b/i.test(rest);
-          const typeClean = rest.split(/\b(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|REFERENCES|UNIQUE|CHECK)\b/i)[0].trim().toUpperCase();
-          const typeNorm = typeClean.replace(/\s+/g, ' ').replace(/\b(TIMESTAMP|TIMESTAMPTZ|TIME|TIMETZ)\s*\(\d+\)/g, '$1');
+        let body;
+        if (m) {
+          body = extractBalancedBlock(source, m.index + m[0].length - 1, '(', ')', '--');
+        } else {
+          const firstParen = source.indexOf('(');
+          const lastParen = source.lastIndexOf(')');
+          body = (firstParen !== -1 && lastParen > firstParen) ? source.slice(firstParen + 1, lastParen) : source;
+        }
+        for (const [line, comment] of splitSqlClauses(body)) {
+          if (/^(PRIMARY\s+KEY|FOREIGN\s+KEY|CONSTRAINT|UNIQUE|CHECK|EXCLUDE|LIKE)\b/i.test(line)) continue;
+          const wsMatch = line.match(/^(\S+)\s+([\s\S]+)$/);
+          if (!wsMatch) continue;
+          const colName = wsMatch[1].replace(/^"|"$/g, '');
+          const rest = wsMatch[2].trim();
+          const nullable = !/\b(?:NOT\s+NULL|PRIMARY\s+KEY)\b/i.test(rest);
+          const typeClean = rest.split(/\b(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|REFERENCES|UNIQUE|CHECK|GENERATED)\b/i)[0].trim().toUpperCase();
+          const typeNorm = typeClean.toLowerCase().replace(/\s+/g, ' ').replace(/\b(timestamp|timestamptz|time|timetz)\s*\(\d+\)/g, '$1');
           let size = 8, align = 4;
-          const charMatch = typeNorm.match(/^(?:CHARACTER|CHAR)\s*\((\d+)\)$/);
+          const charMatch = typeNorm.match(/^(?:character|char)\s*\((\d+)\)$/);
           if (charMatch) {
             const n = parseInt(charMatch[1], 10);
             size = n + 1;
             align = n > 1 ? 4 : 1;
-          } else if (SQL_TYPES[typeNorm]) {
-            [size, align] = SQL_TYPES[typeNorm];
+          } else if (SQL_TYPES[typeNorm.toUpperCase()]) {
+            [size, align] = SQL_TYPES[typeNorm.toUpperCase()];
           }
           fields.push({
             name: colName,
@@ -1336,6 +1615,7 @@ pub struct TelemetryFrame {
           const cl = Math.floor(offset / CACHE_LINE_BYTES);
           placed.push({
             ...f,
+            origIdx: idx,
             colorIdx: idx % FIELD_PALETTE.length,
             offset,
             totalBytes: 0,
@@ -1357,6 +1637,7 @@ pub struct TelemetryFrame {
 
         placed.push({
           ...f,
+          origIdx: idx,
           colorIdx: idx % FIELD_PALETTE.length,
           offset,
           totalBytes: totalFieldBytes,
@@ -1400,6 +1681,8 @@ pub struct TelemetryFrame {
               cacheLine: overlapStart,
               fieldA: a.name,
               fieldB: b.name,
+              fieldAIdx: a.origIdx,
+              fieldBIdx: b.origIdx,
               offsetA: a.offset,
               offsetB: b.offset,
               distance: dist
@@ -1472,18 +1755,26 @@ pub struct TelemetryFrame {
         lines.push(`struct ${structName} {`);
         fields.forEach((f, idx) => {
           const pf = placedList[idx];
-          let baseT = f.rawType;
-          let arrSuffix = '';
-          const m = f.rawType.match(/^(.+?)((?:\[\d+\])+)$/);
-          if (m) {
-            baseT = m[1];
-            arrSuffix = m[2];
+          const escapedName = f.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const fnRe = new RegExp(`\\(\\s*\\*+\\s*${escapedName}\\s*\\)\\s*\\(`);
+          let declStr;
+          if (fnRe.test(f.rawType)) {
+            declStr = f.rawType;
+          } else {
+            let baseT = f.rawType;
+            let arrSuffix = '';
+            const m = f.rawType.match(/^(.+?)((?:\[\d+\])+)$/);
+            if (m) {
+              baseT = m[1];
+              arrSuffix = m[2];
+            }
+            declStr = `${baseT} ${f.name}${arrSuffix}`;
           }
           const hotTag = f.isHot && !/atomic/i.test(f.rawType) ? ' @hot' : '';
           const meta = pf
             ? ` // offset: ${String(pf.offset).padStart(2, ' ')}B | size: ${String(pf.totalBytes).padStart(2, ' ')}B | align: ${pf.align}B${hotTag}`
             : (f.isHot ? ' // @hot' : '');
-          lines.push(`    ${baseT} ${f.name}${arrSuffix};${meta}`);
+          lines.push(`    ${declStr};${meta}`);
         });
         lines.push('};');
       } else if (lang === 'go') {
@@ -1703,6 +1994,12 @@ pub struct TelemetryFrame {
       if (optReport.totalSize > origReport.totalSize) {
         optReport = origReport;
         finalOptFields = [...state.fields];
+      }
+
+      if (state.selectedByteIndex === null) {
+        document.getElementById('byteInspectorMain').innerHTML =
+          '<span class="font-bold">BYTE INSPECTOR //</span> Hover or click any byte cell below to inspect offset alignment, cache-line residency, and padding reason.';
+        document.getElementById('byteInspectorMeta').textContent = '64B L1 Line = 4 rows × 16 bytes';
       }
 
       if (syncTextarea) {
@@ -1928,6 +2225,7 @@ pub struct TelemetryFrame {
         state.resolvedLang = parsed.lang;
         state.structName = parsed.structName;
         state.fields = parsed.fields;
+        state.selectedByteIndex = null;
         populateNewFieldTypeDropdown(state.resolvedLang);
         renderAll(false);
         showToast(`TARGET ABI SET TO ${state.resolvedLang.toUpperCase()}`);
@@ -1935,20 +2233,33 @@ pub struct TelemetryFrame {
 
       // Live Source Code Editor
       document.getElementById('sourceEditor').addEventListener('input', (e) => {
+        const prevLang = state.resolvedLang;
         const parsed = parseSource(e.target.value, state.langOverride);
         state.resolvedLang = parsed.lang;
         state.structName = parsed.structName;
         state.fields = parsed.fields;
-        populateNewFieldTypeDropdown(state.resolvedLang);
+        state.selectedByteIndex = null;
+        if (parsed.lang !== prevLang) {
+          populateNewFieldTypeDropdown(state.resolvedLang);
+        }
         renderAll(false);
       });
 
-      // Optimal Packing Button
-      document.getElementById('btnPackNow').addEventListener('click', () => {
-        state.fields = optimizeFields(state.fields, state.resolvedLang);
+      function applyOptimalPacking(toastMsg) {
+        const origReport = computeLayout(state.structName, state.resolvedLang, state.fields);
+        const optFields = optimizeFields(state.fields, state.resolvedLang);
+        const optReport = computeLayout(state.structName, state.resolvedLang, optFields);
+        if (optReport.totalSize <= origReport.totalSize) {
+          state.fields = optFields;
+        }
         state.selectedByteIndex = null;
         renderAll(true);
-        showToast('APPLIED OPTIMAL FIELD PERMUTATION // ALIGNMENT HOLES ELIMINATED');
+        showToast(toastMsg);
+      }
+
+      // Optimal Packing Button
+      document.getElementById('btnPackNow').addEventListener('click', () => {
+        applyOptimalPacking('APPLIED OPTIMAL FIELD PERMUTATION // ALIGNMENT HOLES ELIMINATED');
       });
 
       // Reset Preset Button
@@ -1959,6 +2270,7 @@ pub struct TelemetryFrame {
       // Reverse Order & Adversarial Interleave
       document.getElementById('btnReverseOrder').addEventListener('click', () => {
         state.fields.reverse();
+        state.selectedByteIndex = null;
         renderAll(true);
         showToast('INVERTED FIELD DECLARATION SEQUENCE');
       });
@@ -1975,6 +2287,7 @@ pub struct TelemetryFrame {
           }
         }
         state.fields = interleaved;
+        state.selectedByteIndex = null;
         renderAll(true);
         showToast('APPLIED ADVERSARIAL 1B/8B INTERLEAVING (WORST-CASE PADDING)');
       });
@@ -2089,9 +2402,7 @@ pub struct TelemetryFrame {
       });
 
       document.getElementById('btnApplyToEditor').addEventListener('click', () => {
-        state.fields = optimizeFields(state.fields, state.resolvedLang);
-        renderAll(true);
-        showToast('LOADED PACKED DEFINITION INTO ACTIVE EDITOR');
+        applyOptimalPacking('LOADED PACKED DEFINITION INTO ACTIVE EDITOR');
       });
 
       // Fleet Scale Slider & Buttons
@@ -2121,7 +2432,9 @@ pub struct TelemetryFrame {
           return;
         }
         const haz = origReport.hazards[0];
-        const idxB = state.fields.findIndex(f => f.name === haz.fieldB);
+        const idxB = typeof haz.fieldBIdx === 'number'
+          ? haz.fieldBIdx
+          : state.fields.findIndex(f => f.name === haz.fieldB);
         if (idxB !== -1) {
           const placedB = origReport.placed[idxB];
           const prevEnd = placedB.offset - placedB.padBefore;

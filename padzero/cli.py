@@ -107,7 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         source = preset["code"]
         lang = preset["language"] if args.lang == "auto" else args.lang
     elif os.path.isfile(args.target):
-        with open(args.target, encoding="utf-8") as f:
+        with open(args.target, encoding="utf-8-sig") as f:
             source = f.read()
         lang = args.lang
     else:

@@ -338,16 +338,134 @@ def _extract_brace_body(source: str) -> str:
     return source
 
 
-def _extract_balanced_block(
+def _is_char_literal(source: str, quote_idx: int) -> bool:
+    """Returns True if `'` at quote_idx begins a single-line char literal (not a Rust lifetime)."""
+    n = len(source)
+    i = quote_idx + 1
+    if i >= n or source[i] == "\n":
+        return False
+    if source[i] == "\\":
+        i += 2
+        limit = min(n, quote_idx + 16)
+        while i < limit and source[i] != "\n":
+            if source[i] == "'":
+                return True
+            i += 1
+        return False
+    return i + 1 < n and source[i] != "'" and source[i + 1] == "'"
+
+
+def _mask_comments(source: str, line_comment: str = "//") -> str:
+    """Replaces comments and string contents with spaces while preserving offsets and newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_single = False
+    in_double = False
+    in_backtick = False
+    in_line_comment = False
+    in_block_comment = False
+    lc_len = len(line_comment)
+
+    while i < n:
+        ch = source[i]
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                out.append("\n")
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and source[i + 1] == "/":
+                in_block_comment = False
+                out.append("  ")
+                i += 2
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        if in_single:
+            if ch == "\\" and line_comment != "--" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                out.append("'")
+            else:
+                out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and line_comment != "--" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                out.append('"')
+            else:
+                out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+                out.append("`")
+            else:
+                out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+
+        if source.startswith(line_comment, i):
+            in_line_comment = True
+            out.append(" " * lc_len)
+            i += lc_len
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            in_block_comment = True
+            out.append("  ")
+            i += 2
+            continue
+        if ch == "'" and (line_comment == "--" or _is_char_literal(source, i)):
+            in_single = True
+            out.append("'")
+            i += 1
+            continue
+        if ch == '"' and line_comment != "--":
+            in_double = True
+            out.append('"')
+            i += 1
+            continue
+        if ch == "`" and line_comment != "--":
+            in_backtick = True
+            out.append("`")
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def _extract_balanced_block_with_end(
     source: str,
     open_idx: int,
     open_ch: str = "{",
     close_ch: str = "}",
     line_comment: str = "//",
-) -> str:
-    """Extracts the substring inside balanced delimiters starting at open_idx."""
+) -> tuple[str, int]:
+    """Extracts the substring inside balanced delimiters and returns (body, close_idx)."""
     if open_idx < 0 or open_idx >= len(source) or source[open_idx] != open_ch:
-        return _extract_brace_body(source) if open_ch == "{" else source
+        if open_ch == "{":
+            first = source.find("{")
+            last = source.rfind("}")
+            if first != -1 and last > first:
+                return source[first + 1 : last], last
+        return source, len(source)
     depth = 0
     i = open_idx
     n = len(source)
@@ -402,7 +520,7 @@ def _extract_balanced_block(
             in_block_comment = True
             i += 2
             continue
-        if ch == "'":
+        if ch == "'" and (line_comment == "--" or _is_char_literal(source, i)):
             in_single = True
             i += 1
             continue
@@ -420,10 +538,24 @@ def _extract_balanced_block(
         elif ch == close_ch:
             depth -= 1
             if depth == 0:
-                return source[open_idx + 1 : i]
+                return source[open_idx + 1 : i], i
         i += 1
 
-    return source[open_idx + 1 :]
+    return source[open_idx + 1 :], len(source)
+
+
+def _extract_balanced_block(
+    source: str,
+    open_idx: int,
+    open_ch: str = "{",
+    close_ch: str = "}",
+    line_comment: str = "//",
+) -> str:
+    """Extracts the substring inside balanced delimiters starting at open_idx."""
+    body, _ = _extract_balanced_block_with_end(
+        source, open_idx, open_ch, close_ch, line_comment
+    )
+    return body
 
 
 def _split_c_like_lines(body: str) -> list[tuple[str, str]]:
@@ -473,16 +605,89 @@ def _split_c_like_lines(body: str) -> list[tuple[str, str]]:
     return results
 
 
-def _split_go_line(line: str) -> tuple[str, str]:
-    """Extracts declaration and comment from a Go struct line, ignoring // inside struct tags."""
+def _split_c_statements(body: str) -> list[tuple[str, str]]:
+    """Accumulates C struct field declarations terminated by ';' while preserving comments."""
+    statements: list[tuple[str, str]] = []
+    cur_code: list[str] = []
+    cur_comments: list[str] = []
+    for line, comment in _split_c_like_lines(body):
+        if line.startswith("#"):
+            continue
+        if comment:
+            cur_comments.append(comment)
+        idx = 0
+        while idx < len(line):
+            semi = line.find(";", idx)
+            if semi == -1:
+                rem = line[idx:].strip()
+                if rem:
+                    cur_code.append(rem)
+                break
+            part = line[idx:semi].strip()
+            if part:
+                cur_code.append(part)
+            stmt = " ".join(cur_code).strip()
+            if stmt:
+                statements.append((stmt, " ".join(cur_comments).strip()))
+            cur_code = []
+            cur_comments = []
+            idx = semi + 1
+    return statements
+
+
+def _split_go_statements(body: str) -> list[tuple[str, str]]:
+    """Extracts Go struct statements and comments, handling /* ... */, //, backtick tags, and ';'."""
+    results: list[tuple[str, str]] = []
     out: list[str] = []
-    comment = ""
+    comments: list[str] = []
     i = 0
-    n = len(line)
+    n = len(body)
     in_double = False
     in_backtick = False
+    in_line_comment = False
+    in_block_comment = False
+    brace_depth = 0
+    paren_depth = 0
+
+    def flush() -> None:
+        nonlocal out, comments
+        code = "".join(out).strip()
+        comm = " ".join(c for c in comments if c).strip()
+        if code:
+            results.append((code, comm))
+        out = []
+        comments = []
+
     while i < n:
-        ch = line[i]
+        ch = body[i]
+        if in_line_comment:
+            end = body.find("\n", i)
+            if end == -1:
+                c = body[i:].strip()
+                if c:
+                    comments.append(c)
+                flush()
+                break
+            c = body[i:end].strip()
+            if c:
+                comments.append(c)
+            in_line_comment = False
+            flush()
+            i = end + 1
+            continue
+        if in_block_comment:
+            end = body.find("*/", i)
+            if end == -1:
+                c = body[i:].strip()
+                if c:
+                    comments.append(c)
+                break
+            c = body[i:end].strip()
+            if c:
+                comments.append(c)
+            in_block_comment = False
+            i = end + 2
+            continue
         if in_backtick:
             if ch == "`":
                 in_backtick = False
@@ -491,13 +696,14 @@ def _split_go_line(line: str) -> tuple[str, str]:
         if in_double:
             out.append(ch)
             if ch == "\\" and i + 1 < n:
-                out.append(line[i + 1])
+                out.append(body[i + 1])
                 i += 2
                 continue
             if ch == '"':
                 in_double = False
             i += 1
             continue
+
         if ch == "`":
             in_backtick = True
             i += 1
@@ -507,24 +713,196 @@ def _split_go_line(line: str) -> tuple[str, str]:
             out.append(ch)
             i += 1
             continue
-        if ch == "/" and i + 1 < n and line[i + 1] == "/":
-            comment = line[i + 2 :].strip()
-            break
+        if ch == "/" and i + 1 < n and body[i + 1] == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and body[i + 1] == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+
+        if ch == "\n" or (ch == ";" and brace_depth == 0 and paren_depth == 0):
+            flush()
+            i += 1
+            continue
+
         out.append(ch)
         i += 1
-    return "".join(out).strip(), comment
+
+    flush()
+    return results
+
+
+def _split_rust_items(body: str) -> list[tuple[str, str]]:
+    """Splits Rust struct body lines, also handling single-line comma-separated fields."""
+    items: list[tuple[str, str]] = []
+    for line, comment in _split_c_like_lines(body):
+        if line.startswith("#["):
+            continue
+        cur: list[str] = []
+        angle = 0
+        paren = 0
+        bracket = 0
+        for ch in line:
+            if ch == "<":
+                angle += 1
+            elif ch == ">" and angle > 0:
+                angle -= 1
+            elif ch == "(":
+                paren += 1
+            elif ch == ")" and paren > 0:
+                paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]" and bracket > 0:
+                bracket -= 1
+            elif ch == "," and angle == 0 and paren == 0 and bracket == 0:
+                part = "".join(cur).strip()
+                if part and not part.startswith("#["):
+                    items.append((part, comment))
+                cur = []
+                continue
+            cur.append(ch)
+        rem = "".join(cur).strip()
+        if rem and not rem.startswith("#["):
+            items.append((rem, comment))
+    return items
+
+
+def _split_sql_clauses(body: str) -> list[tuple[str, str]]:
+    """Splits PostgreSQL CREATE TABLE body into top-level column/constraint clauses."""
+    clauses: list[tuple[str, str]] = []
+    cur: list[str] = []
+    comments: list[str] = []
+    i = 0
+    n = len(body)
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+    paren_depth = 0
+    last_just_closed = False
+
+    def flush() -> None:
+        nonlocal cur, comments
+        text = " ".join("".join(cur).split()).strip()
+        comm = " ".join(c for c in comments if c).strip()
+        if text:
+            clauses.append((text, comm))
+        cur = []
+        comments = []
+
+    while i < n:
+        ch = body[i]
+        if in_line_comment:
+            end = body.find("\n", i)
+            if end == -1:
+                c = body[i:].strip()
+                if c:
+                    if last_just_closed and clauses:
+                        prev_t, prev_c = clauses[-1]
+                        clauses[-1] = (prev_t, f"{prev_c} {c}".strip())
+                    else:
+                        comments.append(c)
+                break
+            c = body[i:end].strip()
+            if c:
+                if last_just_closed and clauses:
+                    prev_t, prev_c = clauses[-1]
+                    clauses[-1] = (prev_t, f"{prev_c} {c}".strip())
+                else:
+                    comments.append(c)
+            in_line_comment = False
+            last_just_closed = False
+            i = end + 1
+            continue
+        if in_block_comment:
+            end = body.find("*/", i)
+            if end == -1:
+                break
+            c = body[i:end].strip()
+            if c:
+                comments.append(c)
+            in_block_comment = False
+            i = end + 2
+            continue
+        if in_single:
+            cur.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            cur.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "-" and i + 1 < n and body[i + 1] == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and body[i + 1] == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            last_just_closed = False
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            last_just_closed = False
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            last_just_closed = False
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            last_just_closed = False
+        elif ch == "," and paren_depth == 0:
+            flush()
+            last_just_closed = True
+            i += 1
+            continue
+        elif not ch.isspace():
+            last_just_closed = False
+
+        cur.append(" " if ch in "\r\n\t" else ch)
+        i += 1
+
+    flush()
+    return clauses
 
 
 def detect_language(source: str) -> str:
     """Automatically detects whether source is C, Go, Rust, or PostgreSQL DDL."""
-    s = source.strip()
-    if re.search(r"\bCREATE\s+TABLE\b", s, re.IGNORECASE):
+    masked_sql = _mask_comments(source, "--")
+    if re.search(r"\bCREATE\s+TABLE\b", masked_sql, re.IGNORECASE):
         return "sql"
-    if re.search(r"\btype\s+\w+\s+struct\b", s):
+    masked = _mask_comments(source, "//")
+    if re.search(r"\btype\s+\w+(?:\[[^\]]*\])?\s+struct\b", masked):
         return "go"
-    if re.search(r"#\[repr\(", s) or (
-        re.search(r"\b(?:pub(?:\([^)]*\))?\s+)?struct\s+\w+\s*\{", s)
-        and re.search(r"\b\w+\s*:\s*[\w<\[\]&*(]", s)
+    if re.search(r"#\[repr\(", masked) or (
+        re.search(
+            r"\b(?:pub(?:\([^)]*\))?\s+)?struct\s+\w+(?:\s*<[^>]*>)?\s*\{",
+            masked,
+        )
+        and re.search(r"\b\w+\s*:\s*[A-Za-z_<\[\]&*(]", masked)
     ):
         return "rust"
     return "c"
@@ -552,36 +930,44 @@ def _is_hot_or_atomic(name: str, raw_type: str, comment: str) -> bool:
 
 
 def parse_c_struct(source: str) -> tuple[str, list[FieldSpec]]:
-    open_match = re.search(r"\bstruct(?:\s+(\w+))?\s*\{", source)
-    tds_match = re.search(r"\}\s*(\w+)\s*;", source)
+    masked = _mask_comments(source, "//")
+    open_match = re.search(r"\bstruct(?:\s+(\w+))?\s*\{", masked)
+    if open_match:
+        body, close_idx = _extract_balanced_block_with_end(
+            source, open_match.end() - 1, "{", "}", "//"
+        )
+        tds_match = (
+            re.match(r"\s*(\w+)\s*;", masked[close_idx + 1 :])
+            if close_idx < len(masked)
+            else None
+        )
+    else:
+        body = _extract_brace_body(source)
+        tds_match = re.search(r"\}\s*(\w+)\s*;", masked)
     struct_name = (
         open_match.group(1)
         if (open_match and open_match.group(1))
         else (tds_match.group(1) if tds_match else "AnonymousStruct")
     )
-    body = (
-        _extract_balanced_block(source, open_match.end() - 1, "{", "}", "//")
-        if open_match
-        else _extract_brace_body(source)
-    )
     fields: list[FieldSpec] = []
 
-    for line, comment in _split_c_like_lines(body):
-        if not line.endswith(";"):
-            continue
-        decl = line[:-1].strip()
-        if not decl:
-            continue
-
+    for decl, comment in _split_c_statements(body):
+        fn_match = re.match(r"^(.+?)\(\s*(\*+)\s*(\w+)\s*\)\s*\([^)]*\)\s*$", decl)
         arr_match = re.search(r"(\w+)\s*((?:\[\d+\])+)\s*$", decl)
         count = 1
         arr_dims = ""
-        if arr_match:
+        if fn_match:
+            field_name = fn_match.group(3)
+            type_part = decl
+            size, align = 8, 8
+            display_type = decl
+        elif arr_match:
             field_name = arr_match.group(1)
             arr_dims = arr_match.group(2)
             dims = [int(d) for d in re.findall(r"\[(\d+)\]", arr_dims)]
             count = math.prod(dims) if dims else 1
             type_part = decl[: arr_match.start()].strip()
+            display_type = f"{type_part}{arr_dims}"
         else:
             ptr_match = re.search(r"(\*+)\s*(\w+)\s*$", decl)
             if ptr_match:
@@ -592,20 +978,23 @@ def parse_c_struct(source: str) -> tuple[str, list[FieldSpec]]:
                 if len(parts) != 2:
                     continue
                 type_part, field_name = parts[0].strip(), parts[1].strip()
+            display_type = type_part
 
-        clean_type = re.sub(r"_Atomic\s*\(\s*([^)]+?)\s*\)", r"\1", type_part)
-        clean_type = re.sub(r"\b(volatile|const|restrict|_Atomic)\b", "", clean_type).strip()
-        clean_type = " ".join(clean_type.split())
+        if not fn_match:
+            clean_type = re.sub(r"_Atomic\s*\(\s*([^)]+?)\s*\)", r"\1", type_part)
+            clean_type = re.sub(
+                r"\b(volatile|const|restrict|_Atomic)\b", "", clean_type
+            ).strip()
+            clean_type = " ".join(clean_type.split())
 
-        if "*" in clean_type or "*" in type_part:
-            size, align = 8, 8
-        elif clean_type in C_TYPES:
-            size, align = C_TYPES[clean_type]
-        else:
-            size, align = 4, 4
+            if "*" in clean_type or "*" in type_part:
+                size, align = 8, 8
+            elif clean_type in C_TYPES:
+                size, align = C_TYPES[clean_type]
+            else:
+                size, align = 4, 4
 
         hot = _is_hot_or_atomic(field_name, type_part, comment)
-        display_type = f"{type_part}{arr_dims}" if arr_dims else type_part
         fields.append(
             FieldSpec(
                 name=field_name,
@@ -622,7 +1011,8 @@ def parse_c_struct(source: str) -> tuple[str, list[FieldSpec]]:
 
 
 def parse_go_struct(source: str) -> tuple[str, list[FieldSpec]]:
-    name_match = re.search(r"\btype\s+(\w+)\s+struct\s*\{", source)
+    masked = _mask_comments(source, "//")
+    name_match = re.search(r"\btype\s+(\w+)(?:\[[^\]]*\])?\s+struct\s*\{", masked)
     struct_name = name_match.group(1) if name_match else "GoStruct"
     body = (
         _extract_balanced_block(source, name_match.end() - 1, "{", "}", "//")
@@ -631,17 +1021,19 @@ def parse_go_struct(source: str) -> tuple[str, list[FieldSpec]]:
     )
     fields: list[FieldSpec] = []
 
-    for raw_line in body.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        line, comment = _split_go_line(stripped)
-        if not line:
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            continue
-        field_name, type_part = parts[0].strip(), parts[1].strip()
+    for line, comment in _split_go_statements(body):
+        multi_match = re.match(
+            r"^([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+)\s+(.+)$", line
+        )
+        if multi_match:
+            field_names = [n.strip() for n in multi_match.group(1).split(",")]
+            type_part = multi_match.group(2).strip()
+        else:
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            field_names = [parts[0].strip()]
+            type_part = parts[1].strip()
 
         count = 1
         arr_match = re.match(r"^\[(\d+)\](.+)$", type_part)
@@ -661,12 +1053,13 @@ def parse_go_struct(source: str) -> tuple[str, list[FieldSpec]]:
             or base_type.startswith("<-chan ")
             or base_type.startswith("chan<- ")
             or base_type.startswith("func(")
+            or base_type.startswith("atomic.Pointer")
         ):
             size, align = 8, 8
         elif base_type.startswith("[]"):
             size, align = 24, 8
-        elif base_type.startswith("atomic.Pointer"):
-            size, align = 8, 8
+        elif base_type.startswith("interface{") or base_type.startswith("interface {"):
+            size, align = 16, 8
         elif base_type in GO_TYPES:
             size, align = GO_TYPES[base_type]
         else:
@@ -675,25 +1068,27 @@ def parse_go_struct(source: str) -> tuple[str, list[FieldSpec]]:
         if count == 0:
             is_zero = True
 
-        hot = _is_hot_or_atomic(field_name, type_part, comment)
-        fields.append(
-            FieldSpec(
-                name=field_name,
-                raw_type=type_part,
-                size=size,
-                align=align,
-                count=count,
-                is_atomic_or_hot=hot,
-                is_zero_sized_marker=is_zero,
-                comment=comment,
+        for field_name in field_names:
+            hot = _is_hot_or_atomic(field_name, type_part, comment)
+            fields.append(
+                FieldSpec(
+                    name=field_name,
+                    raw_type=type_part,
+                    size=size,
+                    align=align,
+                    count=count,
+                    is_atomic_or_hot=hot,
+                    is_zero_sized_marker=is_zero,
+                    comment=comment,
+                )
             )
-        )
     return struct_name, fields
 
 
 def parse_rust_struct(source: str) -> tuple[str, list[FieldSpec]]:
+    masked = _mask_comments(source, "//")
     name_match = re.search(
-        r"\b(?:pub(?:\([^)]*\))?\s+)?struct\s+(\w+)\s*\{", source
+        r"\b(?:pub(?:\([^)]*\))?\s+)?struct\s+(\w+)(?:\s*<[^>]*>)?\s*\{", masked
     )
     struct_name = name_match.group(1) if name_match else "RustStruct"
     body = (
@@ -703,10 +1098,7 @@ def parse_rust_struct(source: str) -> tuple[str, list[FieldSpec]]:
     )
     fields: list[FieldSpec] = []
 
-    for line, comment in _split_c_like_lines(body):
-        if line.startswith("#["):
-            continue
-        line = line.rstrip(",").strip()
+    for line, comment in _split_rust_items(body):
         if ":" not in line:
             continue
         left, right = line.split(":", 1)
@@ -720,24 +1112,27 @@ def parse_rust_struct(source: str) -> tuple[str, list[FieldSpec]]:
             base_type = arr_match.group(1).strip()
             count = int(arr_match.group(2))
 
+        norm_type = re.sub(r"\b(?:std|core|alloc)::(?:\w+::)+", "", base_type)
         is_zero = False
-        if base_type == "()" or base_type.startswith("PhantomData"):
+        if norm_type == "()" or norm_type.startswith("PhantomData"):
             size, align = 0, 1
             is_zero = True
-        elif re.match(r"^&(?:'\w+\s+)?(?:mut\s+)?(?:str|\[|dyn\b)", base_type):
+        elif re.match(
+            r"^&(?:'\w+\s+)?(?:mut\s+)?(?:str|\[|dyn\b)", norm_type
+        ) or re.match(r"^(?:Box|Arc)<\s*(?:str|\[|dyn\b)", norm_type):
             size, align = 16, 8
         elif (
-            base_type.startswith("&")
-            or base_type.startswith("*const")
-            or base_type.startswith("*mut")
-            or base_type.startswith("Box<")
-            or base_type.startswith("Arc<")
+            norm_type.startswith("&")
+            or norm_type.startswith("*const")
+            or norm_type.startswith("*mut")
+            or norm_type.startswith("Box<")
+            or norm_type.startswith("Arc<")
         ):
             size, align = 8, 8
-        elif base_type.startswith("Vec<"):
+        elif norm_type.startswith("Vec<"):
             size, align = 24, 8
-        elif base_type in RUST_TYPES:
-            size, align = RUST_TYPES[base_type]
+        elif norm_type in RUST_TYPES:
+            size, align = RUST_TYPES[norm_type]
         else:
             size, align = 8, 8
 
@@ -761,9 +1156,10 @@ def parse_rust_struct(source: str) -> tuple[str, list[FieldSpec]]:
 
 
 def parse_sql_table(source: str) -> tuple[str, list[FieldSpec]]:
+    masked = _mask_comments(source, "--")
     name_match = re.search(
         r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w.\"]+)\s*\(",
-        source,
+        masked,
         re.IGNORECASE,
     )
     table_name = (
@@ -781,21 +1177,11 @@ def parse_sql_table(source: str) -> tuple[str, list[FieldSpec]]:
         )
     fields: list[FieldSpec] = []
 
-    for raw_line in body.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("--"):
-            continue
-        comment = ""
-        if "--" in line:
-            line, comment = line.split("--", 1)
-            line = line.strip()
-            comment = comment.strip()
-        line = line.rstrip(",").strip()
-        if not line:
-            continue
-        upper_head = line.upper()
-        if upper_head.startswith(
-            ("PRIMARY KEY", "FOREIGN KEY", "CONSTRAINT", "UNIQUE", "CHECK")
+    for line, comment in _split_sql_clauses(body):
+        if re.match(
+            r"^(?:PRIMARY\s+KEY|FOREIGN\s+KEY|CONSTRAINT|UNIQUE|CHECK|EXCLUDE|LIKE)\b",
+            line,
+            re.IGNORECASE,
         ):
             continue
 
@@ -804,10 +1190,12 @@ def parse_sql_table(source: str) -> tuple[str, list[FieldSpec]]:
             continue
         col_name = parts[0].strip('"')
         rest = parts[1].strip()
-        nullable = "NOT NULL" not in rest.upper() and "PRIMARY KEY" not in rest.upper()
+        nullable = not bool(
+            re.search(r"\b(?:NOT\s+NULL|PRIMARY\s+KEY)\b", rest, re.IGNORECASE)
+        )
 
         type_clean = re.split(
-            r"\b(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|REFERENCES|UNIQUE|CHECK)\b",
+            r"\b(?:NOT\s+NULL|NULL|DEFAULT|PRIMARY\s+KEY|REFERENCES|UNIQUE|CHECK|GENERATED)\b",
             rest,
             flags=re.IGNORECASE,
         )[0].strip()
@@ -1065,14 +1453,18 @@ def generate_refactored_code(
         )
         lines.append(f"struct {struct_name} {{")
         for f, pf in zip(fields, report.placed_fields):
-            arr_suffix = ""
-            base_t = f.raw_type
-            m = re.match(r"^(.+?)((?:\[\d+\])+)$", f.raw_type)
-            if m:
-                base_t = m.group(1)
-                arr_suffix = m.group(2)
+            if re.search(rf"\(\s*\*+\s*{re.escape(f.name)}\s*\)\s*\(", f.raw_type):
+                decl_str = f.raw_type
+            else:
+                arr_suffix = ""
+                base_t = f.raw_type
+                m = re.match(r"^(.+?)((?:\[\d+\])+)$", f.raw_type)
+                if m:
+                    base_t = m.group(1)
+                    arr_suffix = m.group(2)
+                decl_str = f"{base_t} {f.name}{arr_suffix}"
             lines.append(
-                f"    {base_t} {f.name}{arr_suffix}; "
+                f"    {decl_str}; "
                 f"// offset: {pf.offset:2d}B | size: {pf.size:2d}B | align: {pf.align}B"
             )
         lines.append("};")
